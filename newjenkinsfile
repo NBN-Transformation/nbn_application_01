@@ -1,0 +1,222 @@
+pipeline {
+    agent any
+    environment {
+        AZURE_SUBSCRIPTION_ID = credentials('azure-subscription-id')
+        AZURE_CLIENT_ID = credentials('azure-client-id')
+        AZURE_CLIENT_SECRET = credentials('azure-client-secret')
+        AZURE_TENANT_ID = credentials('azure-tenant-id')
+        RESOURCE_GROUP = 'karate-test-rg'
+        VM_NAME = 'karate-test-vm'
+        LOCATION = 'eastus'
+        VM_SIZE = 'Standard_B1s'
+        ADMIN_USERNAME = 'azureuser'
+        ADMIN_PASSWORD = credentials('azure-vm-password')
+    }
+    
+    stages {
+        stage('Install Azure CLI') {
+            steps {
+                script {
+                    // Check if Azure CLI is already installed
+                    def azureCliInstalled = sh(script: 'az --version', returnStatus: true) == 0
+                    
+                    if (!azureCliInstalled) {
+                        if (isUnix()) {
+                            sh 'curl -sL https://aka.ms/InstallAzureCLIDeb | sudo bash'
+                        } else {
+                            powershell 'Invoke-WebRequest -Uri https://aka.ms/installazurecliwindows -OutFile .\\AzureCLI.msi; Start-Process msiexec.exe -Wait -ArgumentList \'/I AzureCLI.msi /quiet\''
+                        }
+                    }
+                }
+            }
+        }
+        
+        stage('Login to Azure') {
+            steps {
+                script {
+                    sh """
+                        az login --service-principal \
+                            -u $AZURE_CLIENT_ID \
+                            -p $AZURE_CLIENT_SECRET \
+                            --tenant $AZURE_TENANT_ID
+                        az account set --subscription $AZURE_SUBSCRIPTION_ID
+                    """
+                }
+            }
+        }
+        
+        stage('Create Resource Group') {
+            steps {
+                script {
+                    sh "az group create --name $RESOURCE_GROUP --location $LOCATION"
+                }
+            }
+        }
+        
+        stage('Create Azure VM') {
+            steps {
+                script {
+                    sh """
+                        az vm create \
+                            --resource-group $RESOURCE_GROUP \
+                            --name $VM_NAME \
+                            --image UbuntuLTS \
+                            --admin-username $ADMIN_USERNAME \
+                            --admin-password $ADMIN_PASSWORD \
+                            --size $VM_SIZE \
+                            --location $LOCATION \
+                            --public-ip-sku Standard
+                    """
+                    
+                    // Get public IP address
+                    def ipAddress = sh(script: "az vm show -d -g $RESOURCE_GROUP -n $VM_NAME --query publicIps -o tsv", returnStdout: true).trim()
+                    env.VM_IP = ipAddress
+                    echo "VM created with IP: ${env.VM_IP}"
+                }
+            }
+        }
+        
+        stage('Install Apache2 and Java on VM') {
+            steps {
+                script {
+                    // Wait for VM to be fully ready
+                    sleep(time: 1, unit: 'MINUTES')
+                    
+                    // Install Apache2 and Java
+                    sshagent(credentials: ['azure-vm-ssh-key']) {
+                        sh """
+                            ssh -o StrictHostKeyChecking=no $ADMIN_USERNAME@$VM_IP << EOF
+                                sudo apt-get update -y
+                                sudo apt-get install -y apache2 openjdk-11-jdk maven
+                                sudo systemctl start apache2
+                                sudo systemctl enable apache2
+                            EOF
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Install Karate and Create Test') {
+            steps {
+                script {
+                    sshagent(credentials: ['azure-vm-ssh-key']) {
+                        // Create a simple Maven project with Karate
+                        sh """
+                            ssh -o StrictHostKeyChecking=no $ADMIN_USERNAME@$VM_IP << EOF
+                                mkdir -p karate-test/src/test/java/examples
+                                cat > karate-test/pom.xml << 'POM_EOF'
+<project xmlns="http://maven.apache.org/POM/4.0.0" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance"
+    xsi:schemaLocation="http://maven.apache.org/POM/4.0.0 http://maven.apache.org/xsd/maven-4.0.0.xsd">
+    <modelVersion>4.0.0</modelVersion>
+    <groupId>com.example</groupId>
+    <artifactId>karate-test</artifactId>
+    <version>1.0</version>
+    <properties>
+        <project.build.sourceEncoding>UTF-8</project.build.sourceEncoding>
+        <java.version>11</java.version>
+        <karate.version>1.4.0</karate.version>
+    </properties>
+    <dependencies>
+        <dependency>
+            <groupId>com.intuit.karate</groupId>
+            <artifactId>karate-junit5</artifactId>
+            <version>\${karate.version}</version>
+            <scope>test</scope>
+        </dependency>
+    </dependencies>
+    <build>
+        <testResources>
+            <testResource>
+                <directory>src/test/java</directory>
+                <excludes>
+                    <exclude>**/*.java</exclude>
+                </excludes>
+            </testResource>
+        </testResources>
+        <plugins>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-compiler-plugin</artifactId>
+                <version>3.8.1</version>
+                <configuration>
+                    <encoding>UTF-8</encoding>
+                    <source>\${java.version}</source>
+                    <target>\${java.version}</target>
+                    <compilerArgument>-Werror</compilerArgument>
+                </configuration>
+            </plugin>
+            <plugin>
+                <groupId>org.apache.maven.plugins</groupId>
+                <artifactId>maven-surefire-plugin</artifactId>
+                <version>2.22.2</version>
+                <configuration>
+                    <argLine>-Dfile.encoding=UTF-8</argLine>
+                </configuration>
+            </plugin>
+        </plugins>
+    </build>
+</project>
+POM_EOF
+
+                                cat > karate-test/src/test/java/examples/WebServerTest.java << 'JAVA_EOF'
+package examples;
+
+import com.intuit.karate.junit5.Karate;
+
+class WebServerTest {
+    @Karate.Test
+    Karate testWebServer() {
+        return Karate.run("webserver").relativeTo(getClass());
+    }
+}
+JAVA_EOF
+
+                                cat > karate-test/src/test/java/examples/webserver.feature << 'FEATURE_EOF'
+Feature: Test Web Server Reachability
+
+  Scenario: Verify Apache server is reachable
+    Given url 'http://localhost'
+    When method get
+    Then status 200
+    And match responseStatus == 200
+FEATURE_EOF
+                            EOF
+                        """
+                    }
+                }
+            }
+        }
+        
+        stage('Run Karate Tests') {
+            steps {
+                script {
+                    sshagent(credentials: ['azure-vm-ssh-key']) {
+                        sh """
+                            ssh -o StrictHostKeyChecking=no $ADMIN_USERNAME@$VM_IP << EOF
+                                cd karate-test
+                                mvn test -Dtest=WebServerTest
+                            EOF
+                        """
+                    }
+                }
+            }
+        }
+    }
+    
+    post {
+        always {
+            script {
+                // Clean up Azure resources
+                echo "Cleaning up Azure resources..."
+                sh "az group delete --name $RESOURCE_GROUP --yes --no-wait"
+            }
+        }
+        success {
+            echo "Pipeline completed successfully!"
+        }
+        failure {
+            echo "Pipeline failed. Check logs for details."
+        }
+    }
+}
